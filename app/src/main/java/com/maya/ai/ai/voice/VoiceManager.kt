@@ -1,194 +1,167 @@
 package com.maya.ai.ai.voice
 
 import android.content.Context
-import com.maya.ai.ai.AIManager
-import com.maya.ai.data.datastore.PreferencesManager
+import android.media.MediaPlayer
+import android.speech.tts.TextToSpeech
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.Locale
 
-/**
- * Central manager for all voice-related functionality
- * Coordinates speech recognition, synthesis, wake word detection, and AI responses
- */
+sealed class TTSEvent {
+    data object Ready : TTSEvent()
+    data class Speaking(val text: String) : TTSEvent()
+    data object Completed : TTSEvent()
+    data class Error(val message: String) : TTSEvent()
+}
+
+class AudioPlayer {
+    private var mediaPlayer: MediaPlayer? = null
+
+    fun playFromUrlOrPath(source: String, onCompletion: (() -> Unit)? = null) {
+        stop()
+        try {
+            val player = MediaPlayer().apply {
+                setDataSource(source)
+                setOnPreparedListener { mp ->
+                    mp.start()
+                }
+                setOnCompletionListener { mp ->
+                    mp.release()
+                    if (mediaPlayer === mp) {
+                        mediaPlayer = null
+                    }
+                    onCompletion?.invoke()
+                }
+                setOnErrorListener { mp, what, extra ->
+                    mp.release()
+                    if (mediaPlayer === mp) {
+                        mediaPlayer = null
+                    }
+                    onCompletion?.invoke()
+                    true
+                }
+                prepareAsync()
+            }
+            mediaPlayer = player
+        } catch (_: Exception) {
+            onCompletion?.invoke()
+        }
+    }
+
+    fun stop() {
+        mediaPlayer?.let { mp ->
+            try {
+                if (mp.isPlaying) {
+                    mp.stop()
+                }
+            } catch (_: Exception) {
+            } finally {
+                mp.release()
+            }
+        }
+        mediaPlayer = null
+    }
+
+    fun release() {
+        stop()
+    }
+}
+
 class VoiceManager(
     private val context: Context,
-    private val aiManager: AIManager,
-    private val preferencesManager: PreferencesManager
+    private val aiManager: Any? = null,
+    private val preferencesManager: Any? = null
 ) {
-    private val scope = CoroutineScope(Dispatchers.Main)
-    
-    private val voiceRecognizer = VoiceRecognizer(context)
-    private val voiceSynthesizer = VoiceSynthesizer(context)
-    private val wakeWordDetector = WakeWordDetector(voiceRecognizer)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioPlayer = AudioPlayer()
 
-    private val _isListening = MutableStateFlow(false)
-    val isListening: StateFlow<Boolean> = _isListening
+    private val _ttsEvents = MutableStateFlow<TTSEvent?>(null)
+    val ttsEvents: StateFlow<TTSEvent?> = _ttsEvents.asStateFlow()
 
     private val _isSpeaking = MutableStateFlow(false)
-    val isSpeaking: StateFlow<Boolean> = _isSpeaking
+    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
-    private val _currentTranscript = MutableStateFlow("")
-    val currentTranscript: StateFlow<String> = _currentTranscript
+    private var tts: TextToSpeech? = null
+    private var isTtsInitialized = false
 
     init {
-        // Initialize TTS
-        voiceSynthesizer.initialize { success ->
-            if (!success) {
-                // Handle TTS initialization failure
-            }
-        }
+        initTts()
+    }
 
-        // Listen to wake word detection
-        scope.launch {
-            wakeWordDetector.wakeWordDetected.collect { detected ->
-                if (detected) {
-                    onWakeWordDetected()
+    private fun initTts() {
+        try {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val langResult = tts?.setLanguage(Locale("hi", "IN"))
+                    if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts?.language = Locale.US
+                    }
+                    isTtsInitialized = true
+                    _ttsEvents.value = TTSEvent.Ready
+                } else {
+                    isTtsInitialized = false
+                    _ttsEvents.value = TTSEvent.Error("TTS initialization failed with status: $status")
                 }
             }
+        } catch (e: Exception) {
+            isTtsInitialized = false
+            _ttsEvents.value = TTSEvent.Error(e.message ?: "Unable to initialize TTS")
         }
+    }
 
-        // Listen to voice recognition results
+    fun speak(text: String, utteranceId: String = "dholi_utterance") {
+        if (text.isBlank()) return
         scope.launch {
-            voiceRecognizer.voiceResults.collect { result ->
-                handleVoiceResult(result)
+            if (!isTtsInitialized || tts == null) {
+                _ttsEvents.value = TTSEvent.Error("TTS is not ready yet")
+                return@launch
+            }
+            _isSpeaking.value = true
+            _ttsEvents.value = TTSEvent.Speaking(text)
+            val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (result == TextToSpeech.ERROR) {
+                _isSpeaking.value = false
+                _ttsEvents.value = TTSEvent.Error("Failed to speak text")
+            } else {
+                _isSpeaking.value = false
+                _ttsEvents.value = TTSEvent.Completed
             }
         }
+    }
 
-        // Listen to TTS events
+    fun playAudio(source: String) {
         scope.launch {
-            voiceSynthesizer.events.collect { event ->
-                when (event) {
-                    is TTSEvent.Started -> _isSpeaking.value = true
-                    is TTSEvent.Completed -> _isSpeaking.value = false
-                    is TTSEvent.Error -> _isSpeaking.value = false
-                }
+            _isSpeaking.value = true
+            audioPlayer.playFromUrlOrPath(source) {
+                _isSpeaking.value = false
+                _ttsEvents.value = TTSEvent.Completed
             }
         }
     }
 
-    suspend fun startWakeWordDetection() {
-        val wakeWordEnabled = preferencesManager.wakeWordEnabled.first()
-        if (wakeWordEnabled) {
-            wakeWordDetector.startDetection()
+    fun stopAll() {
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
         }
-    }
-
-    fun stopWakeWordDetection() {
-        wakeWordDetector.stopDetection()
-    }
-
-    fun startListening() {
-        _isListening.value = true
-        scope.launch {
-            val language = preferencesManager.ttsLanguage.first()
-            voiceRecognizer.startListening(language)
-        }
-    }
-
-    fun stopListening() {
-        _isListening.value = false
-        voiceRecognizer.stopListening()
-        _currentTranscript.value = ""
-    }
-
-    fun speak(text: String) {
-        scope.launch {
-            val language = preferencesManager.ttsLanguage.first()
-            val speed = preferencesManager.ttsSpeed.first()
-            voiceSynthesizer.speak(text, language, speed)
-        }
-    }
-
-    fun speakWithCartesia(text: String) {
-        scope.launch {
-            val language = preferencesManager.ttsLanguage.first()
-            val result = aiManager.synthesizeSpeech(text, language)
-            
-            result.fold(
-                onSuccess = { audioData ->
-                    audioPlayer.playAudio(audioData)
-                    _isSpeaking.value = true
-                },
-                onFailure = {
-                    // Fallback to Android TTS
-                    speak(text)
-                }
-            )
-        }
-    }
-
-    fun stopSpeaking() {
-        voiceSynthesizer.stop()
         audioPlayer.stop()
         _isSpeaking.value = false
     }
 
-    private fun onWakeWordDetected() {
-        // Play acknowledgment sound or speak
-        scope.launch {
-            speak("Yes?")
-            kotlinx.coroutines.delay(1000)
-            startListening()
+    fun release() {
+        stopAll()
+        try {
+            tts?.shutdown()
+        } catch (_: Exception) {
         }
-    }
-
-    private fun handleVoiceResult(result: VoiceResult) {
-        when (result) {
-            is VoiceResult.Success -> {
-                _currentTranscript.value = result.text
-                processVoiceCommand(result.text)
-            }
-            is VoiceResult.Partial -> {
-                _currentTranscript.value = result.text
-            }
-            is VoiceResult.Error -> {
-                _currentTranscript.value = ""
-                _isListening.value = false
-            }
-            is VoiceResult.SpeechEnded -> {
-                _isListening.value = false
-            }
-            else -> { /* Ignore other events */ }
-        }
-    }
-
-    private fun processVoiceCommand(command: String) {
-        scope.launch {
-            // Send to AI for processing
-            val result = aiManager.sendMessage(command)
-            
-            result.fold(
-                onSuccess = { response ->
-                    // Speak the AI response
-                    val ttsEnabled = preferencesManager.ttsEnabled.first()
-                    if (ttsEnabled) {
-                        speak(response)
-                    }
-                    
-                    // Check if continuous listening is enabled
-                    val continuousListening = preferencesManager.continuousListening.first()
-                    if (continuousListening) {
-                        kotlinx.coroutines.delay(2000)
-                        startListening()
-                    }
-                },
-                onFailure = { error ->
-                    speak("Sorry, I encountered an error: ${error.message}")
-                }
-            )
-        }
-    }
-
-    fun destroy() {
-        stopListening()
-        stopWakeWordDetection()
-        voiceRecognizer.destroy()
-        voiceSynthesizer.shutdown()
-        audioPlayer.stop()
+        tts = null
+        audioPlayer.release()
+        scope.cancel()
     }
 }
