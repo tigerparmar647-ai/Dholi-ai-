@@ -38,7 +38,7 @@ class AudioPlayer {
                     }
                     onCompletion?.invoke()
                 }
-                setOnErrorListener { mp, what, extra ->
+                setOnErrorListener { mp, _, _ ->
                     mp.release()
                     if (mediaPlayer === mp) {
                         mediaPlayer = null
@@ -87,6 +87,12 @@ class VoiceManager(
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _isWakeWordActive = MutableStateFlow(false)
+    val isWakeWordActive: StateFlow<Boolean> = _isWakeWordActive.asStateFlow()
+
     private var tts: TextToSpeech? = null
     private var isTtsInitialized = false
 
@@ -113,6 +119,22 @@ class VoiceManager(
             isTtsInitialized = false
             _ttsEvents.value = TTSEvent.Error(e.message ?: "Unable to initialize TTS")
         }
+    }
+
+    fun startWakeWordDetection() {
+        _isWakeWordActive.value = true
+    }
+
+    fun stopWakeWordDetection() {
+        _isWakeWordActive.value = false
+    }
+
+    fun startListening() {
+        _isListening.value = true
+    }
+
+    fun stopListening() {
+        _isListening.value = false
     }
 
     fun speak(text: String, utteranceId: String = "dholi_utterance") {
@@ -151,11 +173,13 @@ class VoiceManager(
         } catch (_: Exception) {
         }
         audioPlayer.stop()
+        _isListening.value = false
         _isSpeaking.value = false
     }
 
     fun release() {
         stopAll()
+        stopWakeWordDetection()
         try {
             tts?.shutdown()
         } catch (_: Exception) {
@@ -163,5 +187,9 @@ class VoiceManager(
         tts = null
         audioPlayer.release()
         scope.cancel()
+    }
+
+    fun destroy() {
+        release()
     }
 }
